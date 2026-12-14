@@ -1,6 +1,8 @@
 import { parseJsonSafe } from '../../shared/values.js';
 import { parseFiniteNumber } from '../../shared/numbers.js';
 import { isUnsupportedCheckinMessage } from '../alertRules.js';
+import { config } from '../../config.js';
+import { isTurnstileRequiredMessage, solveTurnstileToken } from '../turnstileSolver.js';
 import type { RequestInit as UndiciRequestInit } from 'undici';
 import {
   BasePlatformAdapter,
@@ -775,6 +777,52 @@ export class NewApiAdapter extends BasePlatformAdapter {
     }
   }
 
+  private async fetchTurnstileSiteKey(baseUrl: string): Promise<string> {
+    try {
+      const res = await this.fetchJson<any>(`${baseUrl}/api/status`);
+      return String(res?.data?.turnstile_site_key ?? '').trim();
+    } catch {
+      return '';
+    }
+  }
+
+  private async tryTurnstileCheckin(baseUrl: string, headers: Record<string, string>): Promise<CheckinResult | null> {
+    const solverUrl = config.turnstileSolverUrl.trim();
+    if (!solverUrl) return null;
+    let siteKey = config.turnstileSiteKey.trim();
+    if (!siteKey) siteKey = await this.fetchTurnstileSiteKey(baseUrl);
+    if (!siteKey) return null;
+
+    const solved = await solveTurnstileToken({
+      siteUrl: baseUrl,
+      siteKey,
+      solverUrl,
+      apiKey: config.turnstileSolverApiKey,
+    });
+    if (!solved.success) {
+      console.warn(`[turnstile] ${baseUrl} solver 失败：${solved.error}`);
+      return null;
+    }
+
+    try {
+      const res = await this.fetchJson<any>(
+        `${baseUrl}/api/user/checkin?turnstile=${encodeURIComponent(solved.token)}`,
+        { method: 'POST', headers },
+      );
+      if (res?.success) {
+        return {
+          success: true,
+          message: res.message || 'checkin success',
+          reward: res.data?.reward?.toString() ?? res.data?.quota_awarded?.toString(),
+        };
+      }
+      const message = this.extractResponseMessage(res);
+      return message ? { success: false, message } : null;
+    } catch {
+      return null;
+    }
+  }
+
   async checkin(baseUrl: string, accessToken: string, platformUserId?: number): Promise<CheckinResult> {
     const resolvedUserId = platformUserId || await this.discoverUserId(baseUrl, accessToken);
     let firstFailureMessage: string | undefined;
@@ -798,6 +846,10 @@ export class NewApiAdapter extends BasePlatformAdapter {
         }
         const directMessage = this.extractResponseMessage(res);
         rememberFailure(directMessage);
+        if (isTurnstileRequiredMessage(directMessage) && config.turnstileSolverUrl) {
+          const turnstileResult = await this.tryTurnstileCheckin(baseUrl, headers);
+          if (turnstileResult) return turnstileResult;
+        }
       } catch (err) {
         const parsed = this.formatRequestErrorMessage(err);
         rememberFailure(parsed);

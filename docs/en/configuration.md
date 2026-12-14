@@ -155,6 +155,9 @@ The following parameters are currently more deployment-level, and it is still re
 | `MODEL_AVAILABILITY_PROBE_INTERVAL_MS` | Batch health check interval (milliseconds) | `1800000` |
 | `MODEL_AVAILABILITY_PROBE_TIMEOUT_MS` | Batch health check single-probe timeout (milliseconds) | `15000` |
 | `MODEL_AVAILABILITY_PROBE_CONCURRENCY` | Batch health check concurrency | `1` |
+| `TURNSTILE_SOLVER_URL` | Cloudflare Turnstile solver URL (used when new-api check-in hits Turnstile; empty disables) | empty |
+| `TURNSTILE_SITE_KEY` | Fallback Turnstile site key (otherwise read from the site's `/api/status` `turnstile_site_key`) | empty |
+| `TURNSTILE_SOLVER_API_KEY` | Optional Bearer API key for the Turnstile solver | empty |
 
 Notes:
 

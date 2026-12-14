@@ -155,6 +155,9 @@
 | `MODEL_AVAILABILITY_PROBE_INTERVAL_MS` | 批量测活间隔（毫秒） | `1800000` |
 | `MODEL_AVAILABILITY_PROBE_TIMEOUT_MS` | 批量测活单次探测超时（毫秒） | `15000` |
 | `MODEL_AVAILABILITY_PROBE_CONCURRENCY` | 批量测活并发数 | `1` |
+| `TURNSTILE_SOLVER_URL` | Cloudflare Turnstile solver 地址（new-api 签到遇到 Turnstile 时调用；留空禁用） | 空 |
+| `TURNSTILE_SITE_KEY` | Turnstile site key 兜底（缺省时读取站点 `/api/status` 的 `turnstile_site_key`） | 空 |
+| `TURNSTILE_SOLVER_API_KEY` | Turnstile solver Bearer 鉴权 key（可选） | 空 |
 
 注意：
 

@@ -88,6 +88,9 @@ export function buildConfig(env: NodeJS.ProcessEnv) {
       ? 'interval' as const
       : 'cron' as const,
     checkinIntervalHours: Math.min(24, Math.max(1, Math.trunc(parseNumber(env.CHECKIN_INTERVAL_HOURS, 6)))),
+    turnstileSolverUrl: (env.TURNSTILE_SOLVER_URL || '').trim().replace(/\/+$/, ''),
+    turnstileSiteKey: (env.TURNSTILE_SITE_KEY || '').trim(),
+    turnstileSolverApiKey: parseOptionalSecret(env.TURNSTILE_SOLVER_API_KEY),
     balanceRefreshCron: env.BALANCE_REFRESH_CRON || '0 * * * *',
     logCleanupCron: env.LOG_CLEANUP_CRON || '0 6 * * *',
     logCleanupConfigured: false,
