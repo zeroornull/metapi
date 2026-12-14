@@ -789,8 +789,10 @@ export class NewApiAdapter extends BasePlatformAdapter {
   private async tryTurnstileCheckin(baseUrl: string, headers: Record<string, string>): Promise<CheckinResult | null> {
     const solverUrl = config.turnstileSolverUrl.trim();
     if (!solverUrl) return null;
-    let siteKey = config.turnstileSiteKey.trim();
-    if (!siteKey) siteKey = await this.fetchTurnstileSiteKey(baseUrl);
+    // The site's own /api/status key wins: a global TURNSTILE_SITE_KEY only
+    // belongs to one site, and Turnstile rejects a foreign key with 110200.
+    let siteKey = await this.fetchTurnstileSiteKey(baseUrl);
+    if (!siteKey) siteKey = config.turnstileSiteKey.trim();
     if (!siteKey) return null;
 
     const solved = await solveTurnstileToken({

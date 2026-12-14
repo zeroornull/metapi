@@ -97,6 +97,42 @@ describe('NewApiAdapter Turnstile check-in', () => {
     expect(result.success).toBe(true);
   });
 
+  it('prefers the site-reported site key over a global TURNSTILE_SITE_KEY', async () => {
+    const baseUrl = await startServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (req.url === '/api/user/checkin' && req.method === 'POST') {
+        res.end(JSON.stringify({ success: false, message: 'Turnstile token 为空' }));
+        return;
+      }
+      if (req.url === '/api/status') {
+        res.end(JSON.stringify({ success: true, data: { turnstile_check: true, turnstile_site_key: 'status-site-key' } }));
+        return;
+      }
+      if (req.url?.startsWith('/turnstile')) {
+        expect(req.url).toContain('sitekey=status-site-key');
+        expect(req.url).not.toContain('global-site-key');
+        res.end(JSON.stringify({ errorId: 0, taskId: 'task-3' }));
+        return;
+      }
+      if (req.url?.startsWith('/result')) {
+        res.end(JSON.stringify({ errorId: 0, solution: { token: 'solved-token-3' } }));
+        return;
+      }
+      if (req.url === '/api/user/checkin?turnstile=solved-token-3' && req.method === 'POST') {
+        res.end(JSON.stringify({ success: true, message: '签到成功' }));
+        return;
+      }
+      res.end(JSON.stringify({ success: false, message: 'not found' }));
+    });
+
+    config.turnstileSolverUrl = baseUrl;
+    config.turnstileSiteKey = 'global-site-key';
+
+    const result = await new NewApiAdapter().checkin(baseUrl, 'session-token', 2573);
+
+    expect(result.success).toBe(true);
+  });
+
   it('keeps the original Turnstile message when no solver is configured', async () => {
     const baseUrl = await startServer((req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
