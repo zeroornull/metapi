@@ -1,5 +1,7 @@
 import { fetch } from 'undici';
+import { mapWithConcurrency } from '../shared/async.js';
 import { errorMessage } from '../shared/errors.js';
+import { INCOME_LOG_TOTAL_TIMEOUT_MS } from '../shared/networkRequest.js';
 import { isSiteDisabled } from '../shared/siteStatus.js';
 import { tryAutoRelogin } from './accountAutoRelogin.js';
 import { AccountUpdateConflictError, withAccountIdentityTransaction } from './accountIdentityTransaction.js';
@@ -62,6 +64,7 @@ function isUnsupportedCheckinRuntimeHealth(health: RuntimeHealthInfo): boolean {
 const INCOME_LOG_TYPES = [1, 4] as const;
 const LOG_PAGE_SIZE = 100;
 const LOG_MAX_PAGES = 6;
+const BALANCE_REFRESH_CONCURRENCY = 4;
 
 function supportsTodayIncomeLogFallback(platform?: string | null): boolean {
   const normalized = (platform || '').toLowerCase();
@@ -128,11 +131,12 @@ function resolveQuotaConversionFactor(platform?: string | null): number {
   return (platform || '').toLowerCase() === 'veloera' ? 1_000_000 : 500_000;
 }
 
-async function fetchTodayIncomeFromLogs(params: {
+export async function fetchTodayIncomeFromLogs(params: {
   baseUrl: string;
   accessToken: string;
   platform?: string | null;
   platformUserId?: number;
+  timeoutMs?: number;
 }): Promise<number | null> {
   const baseUrl = params.baseUrl.trim();
   const accessToken = params.accessToken.trim();
@@ -150,10 +154,16 @@ async function fetchTodayIncomeFromLogs(params: {
 
   let hasAnyLogResponse = false;
   let totalIncome = 0;
+  const timeoutMs = typeof params.timeoutMs === 'number' && Number.isFinite(params.timeoutMs) && params.timeoutMs > 0
+    ? params.timeoutMs
+    : INCOME_LOG_TOTAL_TIMEOUT_MS;
+  const logSignal = AbortSignal.timeout(timeoutMs);
 
   for (const logType of INCOME_LOG_TYPES) {
+    if (logSignal.aborted) break;
     let page = 1;
     while (page <= LOG_MAX_PAGES) {
+      if (logSignal.aborted) break;
       const query = new URLSearchParams({
         p: String(page),
         page_size: String(LOG_PAGE_SIZE),
@@ -170,6 +180,7 @@ async function fetchTodayIncomeFromLogs(params: {
         const response = await fetch(requestUrl, await withSiteProxyRequestInit(requestUrl, {
           method: 'GET',
           headers,
+          signal: logSignal,
         }));
         if (!response.ok) break;
 
@@ -395,25 +406,19 @@ export async function refreshBalance(accountId: number, expectedIdentityRevision
 }
 
 export async function refreshAllBalances() {
-  const rows = await db
+  const rows: Array<typeof schema.accounts.$inferSelect> = await db
     .select()
     .from(schema.accounts)
     .where(eq(schema.accounts.status, 'active'))
     .all();
 
-  const results: Array<{ accountId: number; balance: number | null }> = [];
-
-  await Promise.all(
-    rows.map(async (account) => {
-      try {
-        const info = await refreshBalance(account.id);
-        results.push({ accountId: account.id, balance: info?.balance ?? null });
-      } catch (error) {
-        console.warn(`[Balance] 批量刷新账号 #${account.id} 的余额失败`, error instanceof Error ? error.name : typeof error);
-        results.push({ accountId: account.id, balance: null });
-      }
-    }),
-  );
-
-  return results;
+  return mapWithConcurrency(rows, BALANCE_REFRESH_CONCURRENCY, async (account) => {
+    try {
+      const info = await refreshBalance(account.id);
+      return { accountId: account.id, balance: info?.balance ?? null };
+    } catch (error) {
+      console.warn(`[Balance] 批量刷新账号 #${account.id} 的余额失败`, error instanceof Error ? error.name : typeof error);
+      return { accountId: account.id, balance: null };
+    }
+  });
 }

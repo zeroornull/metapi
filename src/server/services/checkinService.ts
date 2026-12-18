@@ -11,7 +11,12 @@ import { checkinDetectionLabels } from '../../shared/checkinDetection.js';
 import { refreshSub2ApiManagedSessionSingleflight } from './sub2apiRefreshSingleflight.js';
 import { eq, and } from 'drizzle-orm';
 import { sendNotification } from './notifyService.js';
-import { isCloudflareChallenge, isTokenExpiredError, isUnsupportedCheckinMessage } from './alertRules.js';
+import {
+  isAlreadyCheckedInMessage,
+  isCloudflareChallenge,
+  isTokenExpiredError,
+  isUnsupportedCheckinMessage,
+} from './alertRules.js';
 import { reportTokenExpired } from './alertService.js';
 import { refreshBalance } from './balanceService.js';
 import { parseCheckinRewardAmount } from './checkinRewardParser.js';
@@ -60,26 +65,6 @@ function disabledCheckinOutcome(): CheckinOutcome {
     logMessage: message,
     health: { state: 'disabled', reason: '站点已禁用' },
   };
-}
-
-function isAlreadyCheckedInMessage(message?: string | null): boolean {
-  if (!message) return false;
-  const text = message.trim();
-  if (!text) return false;
-  const normalized = text.toLowerCase();
-  return (
-    normalized.includes('already checked in') ||
-    normalized.includes('already signed') ||
-    normalized.includes('already sign in') ||
-    text.includes('\u4eca\u65e5\u5df2\u7b7e\u5230') ||
-    text.includes('\u4eca\u5929\u5df2\u7b7e\u5230') ||
-    text.includes('\u4eca\u5929\u5df2\u7ecf\u7b7e\u5230') ||
-    text.includes('\u4eca\u65e5\u5df2\u7ecf\u7b7e\u5230') ||
-    text.includes('\u5df2\u7ecf\u7b7e\u5230') ||
-    text.includes('\u5df2\u7b7e\u5230') ||
-    text.includes('\u91cd\u590d\u7b7e\u5230') ||
-    text.includes('\u7b7e\u5230\u8fc7')
-  );
 }
 
 function isManualVerificationRequiredMessage(message?: string | null): boolean {

@@ -1,6 +1,13 @@
 import { parseJsonSafe } from '../../shared/values.js';
 import { parseFiniteNumber } from '../../shared/numbers.js';
-import { isUnsupportedCheckinMessage } from '../alertRules.js';
+import {
+  BALANCE_TOTAL_TIMEOUT_MS,
+  CHECKIN_RETRY_DELAYS_MS,
+  describeErrorCause,
+  isRetryableNetworkError,
+  retryOnNetworkError,
+} from '../../shared/networkRequest.js';
+import { isAlreadyCheckedInMessage, isUnsupportedCheckinMessage } from '../alertRules.js';
 import { config } from '../../config.js';
 import { isTurnstileRequiredMessage, solveTurnstileToken } from '../turnstileSolver.js';
 import type { RequestInit as UndiciRequestInit } from 'undici';
@@ -40,10 +47,19 @@ import {
 } from './oneApiProtocol.js';
 
 const TOKEN_GROUP_FIELDS = ['group', 'group_name', 'token_group'] as const;
+const MAX_USER_ID_PROBE_CANDIDATES = 8;
 
 export class NewApiAdapter extends BasePlatformAdapter {
   override readonly supportsCheckin: boolean = true;
   readonly platformName: string = 'new-api';
+
+  protected get checkinRetryDelaysMs(): readonly number[] {
+    return CHECKIN_RETRY_DELAYS_MS;
+  }
+
+  protected get balanceTotalTimeoutMs(): number {
+    return BALANCE_TOTAL_TIMEOUT_MS;
+  }
 
   async detect(url: string): Promise<boolean> {
     try {
@@ -246,11 +262,11 @@ export class NewApiAdapter extends BasePlatformAdapter {
     for (const guessed of this.extractLikelyUserIds(token)) {
       push(guessed);
     }
-    for (const id of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20, 50, 100, 8899, 11494]) {
+    for (const id of [8899, 11494, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20, 50, 100]) {
       push(id);
     }
 
-    return candidates;
+    return candidates.slice(0, MAX_USER_ID_PROBE_CANDIDATES);
   }
 
   private parseGroupKeys(payload: any): string[] {
@@ -328,16 +344,42 @@ export class NewApiAdapter extends BasePlatformAdapter {
       : '';
     if (!raw) return null;
 
+    const causeSuffix = describeErrorCause(err);
+    const withCause = (message: string) => {
+      if (!causeSuffix || message.includes(`(${causeSuffix})`)) return message;
+      return `${message} (${causeSuffix})`;
+    };
+
     const httpMatch = raw.match(/^(HTTP\s+\d+):\s*([\s\S]+)$/);
-    if (!httpMatch) return raw;
+    if (!httpMatch) return withCause(raw);
 
     const [, prefix, payloadRaw] = httpMatch;
     const payload = parseJsonSafe<any>(payloadRaw);
     const bodyMessage = this.extractResponseMessage(payload);
-    if (bodyMessage) return `${prefix}: ${bodyMessage}`;
+    if (bodyMessage) return withCause(`${prefix}: ${bodyMessage}`);
     const htmlSummary = this.extractHtmlErrorSummary(payloadRaw);
-    if (htmlSummary) return `${prefix}: ${htmlSummary}`;
-    return raw;
+    if (htmlSummary) return withCause(`${prefix}: ${htmlSummary}`);
+    return withCause(raw);
+  }
+
+  private isUserIdHeaderRequiredMessage(message?: string | null): boolean {
+    if (!message) return false;
+    const text = message.toLowerCase();
+    return (
+      text.includes('new-api-user') ||
+      text.includes('new api user') ||
+      text.includes('x-user-id') ||
+      text.includes('veloera-user') ||
+      text.includes('user-id') ||
+      text.includes('user id') ||
+      text.includes('missing user') ||
+      text.includes('用户id') ||
+      text.includes('用户 id')
+    );
+  }
+
+  private fetchCheckinJsonWithRetry<T>(request: () => Promise<T>): Promise<T> {
+    return retryOnNetworkError(request, { retryDelaysMs: this.checkinRetryDelaysMs });
   }
 
   private extractResponseMessage(payload: any): string {
@@ -428,6 +470,7 @@ export class NewApiAdapter extends BasePlatformAdapter {
     baseUrl: string,
     accessToken: string,
     candidateUserIds: Array<number | null | undefined>,
+    signal?: AbortSignal,
   ): Promise<string | null> {
     let failureMessage: string | null = null;
     const rememberFailure = (message: string) => {
@@ -442,12 +485,12 @@ export class NewApiAdapter extends BasePlatformAdapter {
     ));
 
     if (uniqueCandidateUserIds.length === 0) {
-      await this.fetchUserSelfByCookie(baseUrl, accessToken, undefined, rememberFailure);
+      await this.fetchUserSelfByCookie(baseUrl, accessToken, undefined, rememberFailure, signal);
       return failureMessage;
     }
 
     for (const userId of uniqueCandidateUserIds) {
-      await this.fetchUserSelfByCookie(baseUrl, accessToken, userId, rememberFailure);
+      await this.fetchUserSelfByCookie(baseUrl, accessToken, userId, rememberFailure, signal);
       if (failureMessage) {
         return failureMessage;
       }
@@ -466,31 +509,48 @@ export class NewApiAdapter extends BasePlatformAdapter {
     token: string,
     platformUserId?: number,
     onFailureMessage?: (message: string) => void,
+    signal?: AbortSignal,
   ): Promise<any | null> {
     for (const cookie of this.buildCookieCandidates(token)) {
+      if (signal?.aborted) return null;
       try {
         const headers: Record<string, string> = { Cookie: cookie };
         this.appendUserIdCompatibilityHeaders(headers, platformUserId);
-        const res = await this.fetchJsonRaw<any>(`${baseUrl}/api/user/self`, { headers });
+        const res = await this.fetchJsonRaw<any>(`${baseUrl}/api/user/self`, {
+          headers,
+          ...(signal ? { signal } : {}),
+        });
         if (res?.success && res?.data) return res;
         if (typeof res?.message === 'string' && res.message.trim()) {
           onFailureMessage?.(res.message.trim());
         }
-      } catch {}
+      } catch (err) {
+        if (isRetryableNetworkError(err) || signal?.aborted) {
+          const parsed = this.formatRequestErrorMessage(err);
+          if (parsed) onFailureMessage?.(parsed);
+          break;
+        }
+      }
     }
     return null;
   }
 
-  private async probeUserIdByCookie(baseUrl: string, token: string): Promise<number | null> {
+  private async probeUserIdByCookie(baseUrl: string, token: string, signal?: AbortSignal): Promise<number | null> {
     const candidates = this.buildUserIdProbeCandidates(token);
     for (const cookie of this.buildCookieCandidates(token)) {
       for (const id of candidates) {
+        if (signal?.aborted) return null;
         try {
           const headers: Record<string, string> = { Cookie: cookie };
           this.appendUserIdCompatibilityHeaders(headers, id);
-          const res = await this.fetchJsonRaw<any>(`${baseUrl}/api/user/self`, { headers });
+          const res = await this.fetchJsonRaw<any>(`${baseUrl}/api/user/self`, {
+            headers,
+            ...(signal ? { signal } : {}),
+          });
           if (res?.success && res?.data) return id;
-        } catch {}
+        } catch (err) {
+          if (isRetryableNetworkError(err) || signal?.aborted) return null;
+        }
       }
     }
     return null;
@@ -500,8 +560,9 @@ export class NewApiAdapter extends BasePlatformAdapter {
     baseUrl: string,
     token: string,
     currentUserId?: number | null,
+    signal?: AbortSignal,
   ): Promise<number | null> {
-    const probed = await this.probeUserIdByCookie(baseUrl, token);
+    const probed = await this.probeUserIdByCookie(baseUrl, token, signal);
     if (!probed) return null;
     if (typeof currentUserId === 'number' && currentUserId > 0 && probed === currentUserId) {
       return null;
@@ -509,31 +570,53 @@ export class NewApiAdapter extends BasePlatformAdapter {
     return probed;
   }
 
-  private async getApiTokensByCookie(baseUrl: string, token: string, userId?: number | null): Promise<ApiTokenInfo[]> {
+  private async getApiTokensByCookie(
+    baseUrl: string,
+    token: string,
+    userId?: number | null,
+    signal?: AbortSignal,
+  ): Promise<ApiTokenInfo[]> {
     for (const cookie of this.buildCookieCandidates(token)) {
+      if (signal?.aborted) return [];
       try {
         const headers: Record<string, string> = { Cookie: cookie };
         this.appendUserIdCompatibilityHeaders(headers, userId);
-        const res = await this.fetchJsonRaw<any>(`${baseUrl}/api/token/?p=0&size=100`, { headers });
+        const res = await this.fetchJsonRaw<any>(`${baseUrl}/api/token/?p=0&size=100`, {
+          headers,
+          ...(signal ? { signal } : {}),
+        });
         const normalized = normalizeOneApiTokens(readOneApiTokenItems(res) ?? [], TOKEN_GROUP_FIELDS);
         if (normalized.length > 0) return normalized;
-      } catch {}
+      } catch (err) {
+        if (isRetryableNetworkError(err) || signal?.aborted) break;
+      }
     }
     return [];
   }
 
-  private async getSessionModelsByCookie(baseUrl: string, token: string, userId?: number | null): Promise<string[]> {
+  private async getSessionModelsByCookie(
+    baseUrl: string,
+    token: string,
+    userId?: number | null,
+    signal?: AbortSignal,
+  ): Promise<string[]> {
     for (const cookie of this.buildCookieCandidates(token)) {
+      if (signal?.aborted) return [];
       try {
         const headers: Record<string, string> = { Cookie: cookie };
         this.appendUserIdCompatibilityHeaders(headers, userId);
-        const res = await this.fetchJsonRaw<any>(`${baseUrl}/api/user/models`, { headers });
+        const res = await this.fetchJsonRaw<any>(`${baseUrl}/api/user/models`, {
+          headers,
+          ...(signal ? { signal } : {}),
+        });
         if (Array.isArray(res?.data) && res.data.length > 0) return res.data.filter(Boolean);
         if (res?.data && typeof res.data === 'object') {
           const keys = Object.keys(res.data).filter(Boolean);
           if (keys.length > 0) return keys;
         }
-      } catch {}
+      } catch (err) {
+        if (isRetryableNetworkError(err) || signal?.aborted) break;
+      }
     }
     return [];
   }
@@ -583,28 +666,34 @@ export class NewApiAdapter extends BasePlatformAdapter {
     }
   }
 
-  private async discoverUserId(baseUrl: string, accessToken: string): Promise<number | null> {
+  private async discoverUserId(baseUrl: string, accessToken: string, signal?: AbortSignal): Promise<number | null> {
     const jwtId = this.tryDecodeUserId(accessToken);
     if (jwtId) {
       try {
         const res = await this.fetchJsonRaw<any>(`${baseUrl}/api/user/self`, {
           headers: this.authHeaders(accessToken, jwtId),
+          ...(signal ? { signal } : {}),
         });
         if (res?.success && res?.data) return jwtId;
-      } catch {}
+      } catch (err) {
+        if (isRetryableNetworkError(err) || signal?.aborted) return null;
+      }
     }
 
     try {
       const res = await this.fetchJsonRaw<any>(`${baseUrl}/api/user/self`, {
         headers: { Authorization: `Bearer ${accessToken}` },
+        ...(signal ? { signal } : {}),
       });
       if (res?.success && res?.data?.id) return res.data.id;
-    } catch {}
+    } catch (err) {
+      if (isRetryableNetworkError(err) || signal?.aborted) return null;
+    }
 
-    const cookieRes = await this.fetchUserSelfByCookie(baseUrl, accessToken);
+    const cookieRes = await this.fetchUserSelfByCookie(baseUrl, accessToken, undefined, undefined, signal);
     if (cookieRes?.success && cookieRes?.data?.id) return cookieRes.data.id;
 
-    const cookieId = await this.probeUserIdByCookie(baseUrl, accessToken);
+    const cookieId = await this.probeUserIdByCookie(baseUrl, accessToken, signal);
     if (cookieId) return cookieId;
 
     return null;
@@ -828,7 +917,11 @@ export class NewApiAdapter extends BasePlatformAdapter {
   async checkin(baseUrl: string, accessToken: string, platformUserId?: number): Promise<CheckinResult> {
     const resolvedUserId = platformUserId || await this.discoverUserId(baseUrl, accessToken);
     let firstFailureMessage: string | undefined;
+    let shouldProbeUserId = false;
     const rememberFailure = (message?: string | null) => {
+      if (this.isUserIdHeaderRequiredMessage(message)) {
+        shouldProbeUserId = true;
+      }
       if (this.shouldPreferCheckinFailureMessage(firstFailureMessage, message)) {
         firstFailureMessage = String(message).trim();
       }
@@ -839,14 +932,17 @@ export class NewApiAdapter extends BasePlatformAdapter {
       try {
         const headers = this.authHeaders(accessToken, resolvedUserId || undefined);
 
-        const res = await this.fetchJson<any>(`${baseUrl}/api/user/checkin`, {
+        const res = await this.fetchCheckinJsonWithRetry(() => this.fetchJson<any>(`${baseUrl}/api/user/checkin`, {
           method: 'POST',
           headers,
-        });
+        }));
         if (res?.success) {
           return { success: true, message: res.message || 'checkin success', reward: res.data?.reward?.toString() };
         }
         const directMessage = this.extractResponseMessage(res);
+        if (isAlreadyCheckedInMessage(directMessage)) {
+          return { success: false, message: directMessage };
+        }
         rememberFailure(directMessage);
         if (isTurnstileRequiredMessage(directMessage) && config.turnstileSolverUrl) {
           const turnstileResult = await this.tryTurnstileCheckin(baseUrl, headers);
@@ -863,18 +959,18 @@ export class NewApiAdapter extends BasePlatformAdapter {
     }
 
     const tryCookieCheckin = async (cookieUserId?: number | null): Promise<CheckinResult | null> => {
-      for (const cookie of this.buildCookieCandidates(accessToken)) {
+      cookieLoop: for (const cookie of this.buildCookieCandidates(accessToken)) {
         try {
           const headers: Record<string, string> = {
             Cookie: cookie,
             'X-Requested-With': 'XMLHttpRequest',
           };
           this.appendUserIdCompatibilityHeaders(headers, cookieUserId);
-          const signInRes = await this.fetchJsonRaw<any>(`${baseUrl}/api/user/sign_in`, {
+          const signInRes = await this.fetchCheckinJsonWithRetry(() => this.fetchJsonRaw<any>(`${baseUrl}/api/user/sign_in`, {
             method: 'POST',
             body: '{}',
             headers,
-          });
+          }));
           if (signInRes?.success) {
             return {
               success: true,
@@ -883,27 +979,35 @@ export class NewApiAdapter extends BasePlatformAdapter {
             };
           }
           const signInMessage = this.extractResponseMessage(signInRes);
+          if (isAlreadyCheckedInMessage(signInMessage)) {
+            return { success: false, message: signInMessage };
+          }
           rememberFailure(signInMessage);
         } catch (err) {
           const parsed = this.formatRequestErrorMessage(err);
           rememberFailure(parsed);
+          if (isRetryableNetworkError(err)) break cookieLoop;
         }
 
         try {
           const headers: Record<string, string> = { Cookie: cookie };
           this.appendUserIdCompatibilityHeaders(headers, cookieUserId);
-          const res = await this.fetchJsonRaw<any>(`${baseUrl}/api/user/checkin`, {
+          const res = await this.fetchCheckinJsonWithRetry(() => this.fetchJsonRaw<any>(`${baseUrl}/api/user/checkin`, {
             method: 'POST',
             headers,
-          });
+          }));
           if (res?.success) {
             return { success: true, message: res.message || 'checkin success', reward: res.data?.reward?.toString() };
           }
           const cookieMessage = this.extractResponseMessage(res);
+          if (isAlreadyCheckedInMessage(cookieMessage)) {
+            return { success: false, message: cookieMessage };
+          }
           rememberFailure(cookieMessage);
         } catch (err) {
           const parsed = this.formatRequestErrorMessage(err);
           rememberFailure(parsed);
+          if (isRetryableNetworkError(err)) break cookieLoop;
         }
       }
 
@@ -913,7 +1017,9 @@ export class NewApiAdapter extends BasePlatformAdapter {
     const initialCookieResult = await tryCookieCheckin(resolvedUserId);
     if (initialCookieResult) return initialCookieResult;
 
-    const alternateCookieUserId = await this.probeAlternateUserIdByCookie(baseUrl, accessToken, resolvedUserId);
+    const alternateCookieUserId = shouldProbeUserId
+      ? await this.probeAlternateUserIdByCookie(baseUrl, accessToken, resolvedUserId)
+      : null;
     if (alternateCookieUserId) {
       const retriedCookieResult = await tryCookieCheckin(alternateCookieUserId);
       if (retriedCookieResult) return retriedCookieResult;
@@ -934,11 +1040,16 @@ export class NewApiAdapter extends BasePlatformAdapter {
   }
 
   async getBalance(baseUrl: string, accessToken: string, platformUserId?: number): Promise<BalanceInfo> {
-    const resolvedUserId = platformUserId || await this.discoverUserId(baseUrl, accessToken);
+    const balanceSignal = AbortSignal.timeout(this.balanceTotalTimeoutMs);
+    const resolvedUserId = platformUserId || await this.discoverUserId(baseUrl, accessToken, balanceSignal);
     let failureMessage: string | null = null;
+    let shouldProbeUserId = false;
     const rememberFailure = (message?: string | null) => {
       const text = typeof message === 'string' ? message.trim() : '';
       if (!text) return;
+      if (this.isUserIdHeaderRequiredMessage(text)) {
+        shouldProbeUserId = true;
+      }
       if (!failureMessage) {
         failureMessage = text;
         return;
@@ -951,13 +1062,19 @@ export class NewApiAdapter extends BasePlatformAdapter {
     try {
       const res = await this.fetchJson<any>(`${baseUrl}/api/user/self`, {
         headers: this.authHeaders(accessToken, resolvedUserId || undefined),
+        signal: balanceSignal,
       });
       if (res?.success && res?.data) {
         return parseOneApiBalance(res.data, 500_000, 'remaining');
       }
       rememberFailure(typeof res?.message === 'string' ? res.message : null);
     } catch (err) {
-      rememberFailure(this.formatRequestErrorMessage(err));
+      const parsed = this.formatRequestErrorMessage(err);
+      rememberFailure(parsed);
+      // 同一站点走 cookie 探测不会绕开网络超时，直接返回避免串行放大成几十次请求。
+      if (isRetryableNetworkError(err) || balanceSignal.aborted) {
+        throw new Error(failureMessage || parsed || 'failed to fetch balance');
+      }
     }
 
     const cookieRes = await this.fetchUserSelfByCookie(
@@ -965,16 +1082,30 @@ export class NewApiAdapter extends BasePlatformAdapter {
       accessToken,
       resolvedUserId || undefined,
       rememberFailure,
+      balanceSignal,
     );
     if (cookieRes?.success && cookieRes?.data) {
       return parseOneApiBalance(cookieRes.data, 500_000, 'remaining');
     }
 
-    const cookieUserId = await this.probeAlternateUserIdByCookie(baseUrl, accessToken, resolvedUserId);
-    if (cookieUserId) {
-      const cookieRetry = await this.fetchUserSelfByCookie(baseUrl, accessToken, cookieUserId, rememberFailure);
-      if (cookieRetry?.success && cookieRetry?.data) {
-        return parseOneApiBalance(cookieRetry.data, 500_000, 'remaining');
+    if (shouldProbeUserId && !balanceSignal.aborted) {
+      const cookieUserId = await this.probeAlternateUserIdByCookie(
+        baseUrl,
+        accessToken,
+        resolvedUserId,
+        balanceSignal,
+      );
+      if (cookieUserId) {
+        const cookieRetry = await this.fetchUserSelfByCookie(
+          baseUrl,
+          accessToken,
+          cookieUserId,
+          rememberFailure,
+          balanceSignal,
+        );
+        if (cookieRetry?.success && cookieRetry?.data) {
+          return parseOneApiBalance(cookieRetry.data, 500_000, 'remaining');
+        }
       }
     }
 

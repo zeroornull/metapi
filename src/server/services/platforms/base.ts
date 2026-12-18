@@ -1,5 +1,6 @@
 import { fetch, type RequestInit as UndiciRequestInit } from 'undici';
 import { parseFiniteNumber } from '../../shared/numbers.js';
+import { PLATFORM_REQUEST_TIMEOUT_MS, withRequestTimeoutSignal } from '../../shared/networkRequest.js';
 import { withSiteProxyRequestInit } from '../siteProxy.js';
 
 export interface CheckinResult {
@@ -298,15 +299,19 @@ export abstract class BasePlatformAdapter implements PlatformAdapter {
     return false;
   }
 
+  protected get requestTimeoutMs(): number {
+    return PLATFORM_REQUEST_TIMEOUT_MS;
+  }
+
   protected async fetchJson<T>(url: string, options?: UndiciRequestInit): Promise<T> {
-    const requestOptions: UndiciRequestInit = {
+    const requestOptions: UndiciRequestInit = withRequestTimeoutSignal({
       ...options,
       body: options?.body ?? undefined,
       headers: {
         'Content-Type': 'application/json',
         ...options?.headers,
       },
-    };
+    }, this.requestTimeoutMs);
     const proxiedRequestOptions = await withSiteProxyRequestInit(url, requestOptions);
     const res = await fetch(url, proxiedRequestOptions);
     if (!res.ok) {

@@ -21,6 +21,9 @@ const CHECKIN_INVALID_URL_TOKEN = 'checkin-invalid-url-token';
 const CHECKIN_INVALID_URL_EXPIRED_SESSION_TOKEN = 'checkin-invalid-url-expired-session-token';
 const CHECKIN_INVALID_URL_FORBIDDEN_SESSION_TOKEN = 'checkin-invalid-url-forbidden-session-token';
 const CHECKIN_CLOUDFLARE_530_TOKEN = 'checkin-cloudflare-530-token';
+const CHECKIN_RETRY_TOKEN = 'checkin-retry-token';
+const CHECKIN_RETRY_ALREADY_TOKEN = 'checkin-retry-already-token';
+const CHECKIN_RETRY_FAIL_TOKEN = 'checkin-retry-fail-token';
 const BALANCE_FAIL_TOKEN = 'balance-fail-token';
 const BALANCE_SHIELD_FAILURE_TOKEN = 'balance-shield-failure-token';
 const GROUP_EXPIRED_TOKEN = 'group-expired-token';
@@ -59,6 +62,12 @@ const CLOUDFLARE_530_HTML = `
   </body>
 </html>
 `;
+
+class FastRetryNewApiAdapter extends NewApiAdapter {
+  protected override get checkinRetryDelaysMs(): readonly number[] {
+    return [0, 0];
+  }
+}
 
 describe('NewApiAdapter', () => {
   let server: ReturnType<typeof createServer>;
@@ -478,6 +487,34 @@ describe('NewApiAdapter', () => {
       }
 
       if (req.url === '/api/user/checkin') {
+        if (typeof req.headers.authorization === 'string' && req.headers.authorization === `Bearer ${CHECKIN_RETRY_TOKEN}`) {
+          const attempts = requests.filter((r) => (
+            r.url === '/api/user/checkin' && r.headers.authorization === `Bearer ${CHECKIN_RETRY_TOKEN}`
+          )).length;
+          if (attempts === 1) {
+            req.socket.destroy();
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: true, message: 'retried-checkin-ok', data: { reward: 3 } }));
+          return;
+        }
+        if (typeof req.headers.authorization === 'string' && req.headers.authorization === `Bearer ${CHECKIN_RETRY_ALREADY_TOKEN}`) {
+          const attempts = requests.filter((r) => (
+            r.url === '/api/user/checkin' && r.headers.authorization === `Bearer ${CHECKIN_RETRY_ALREADY_TOKEN}`
+          )).length;
+          if (attempts === 1) {
+            req.socket.destroy();
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: false, message: '今日已签到' }));
+          return;
+        }
+        if (typeof req.headers.authorization === 'string' && req.headers.authorization === `Bearer ${CHECKIN_RETRY_FAIL_TOKEN}`) {
+          req.socket.destroy();
+          return;
+        }
         if (typeof req.headers.authorization === 'string' && req.headers.authorization === `Bearer ${CHECKIN_CLOUDFLARE_530_TOKEN}`) {
           res.writeHead(530, { 'Content-Type': 'text/html; charset=utf-8' });
           res.end(CLOUDFLARE_530_HTML);
@@ -889,6 +926,50 @@ describe('NewApiAdapter', () => {
 
     expect(result.success).toBe(false);
     expect(result.message).toBe('今天已经签到过啦');
+  });
+
+  it('retries check-in after a network failure and succeeds on the next attempt', async () => {
+    const adapter = new FastRetryNewApiAdapter();
+    const result = await adapter.checkin(baseUrl, CHECKIN_RETRY_TOKEN, 11494);
+
+    expect(result).toEqual({ success: true, message: 'retried-checkin-ok', reward: '3' });
+    expect(
+      requests.filter((r) => r.url === '/api/user/checkin' && r.headers.authorization === `Bearer ${CHECKIN_RETRY_TOKEN}`),
+    ).toHaveLength(2);
+  });
+
+  it('surfaces fetch failed cause when check-in network retries are exhausted', async () => {
+    const adapter = new FastRetryNewApiAdapter();
+    const result = await adapter.checkin(baseUrl, CHECKIN_RETRY_FAIL_TOKEN, 11494);
+
+    expect(result.success).toBe(false);
+    expect(result.message).toBe('fetch failed (UND_ERR_SOCKET)');
+    expect(
+      requests.filter((r) => r.url === '/api/user/checkin' && r.headers.authorization === `Bearer ${CHECKIN_RETRY_FAIL_TOKEN}`),
+    ).toHaveLength(3);
+    expect(
+      requests.filter((r) => typeof r.headers.cookie === 'string' && r.headers.cookie.includes(CHECKIN_RETRY_FAIL_TOKEN)),
+    ).toHaveLength(0);
+  });
+
+  it('treats an already-checked-in reply after a retry as already claimed', async () => {
+    const adapter = new FastRetryNewApiAdapter();
+    const result = await adapter.checkin(baseUrl, CHECKIN_RETRY_ALREADY_TOKEN, 11494);
+
+    expect(result).toEqual({ success: false, message: '今日已签到' });
+    expect(
+      requests.filter((r) => r.url === '/api/user/checkin' && r.headers.authorization === `Bearer ${CHECKIN_RETRY_ALREADY_TOKEN}`),
+    ).toHaveLength(2);
+  });
+
+  it('does not retry non-network check-in failures', async () => {
+    const adapter = new FastRetryNewApiAdapter();
+    const result = await adapter.checkin(baseUrl, CHECKIN_CLOUDFLARE_530_TOKEN, 11494);
+
+    expect(result).toEqual({ success: false, message: 'HTTP 530: Cloudflare Tunnel error (Error 1033)' });
+    expect(
+      requests.filter((r) => r.url === '/api/user/checkin' && r.headers.authorization === `Bearer ${CHECKIN_CLOUDFLARE_530_TOKEN}`),
+    ).toHaveLength(1);
   });
 
   it('returns clean groups from data object without envelope keys', async () => {
