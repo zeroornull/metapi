@@ -10,6 +10,13 @@ import {
 import { isAlreadyCheckedInMessage, isUnsupportedCheckinMessage } from '../alertRules.js';
 import { config } from '../../config.js';
 import { isTurnstileRequiredMessage, solveTurnstileToken } from '../turnstileSolver.js';
+import {
+  isPowExpiredMessage,
+  isPowRequiredMessage,
+  parsePowChallenge,
+  solvePowNonce,
+  type PowChallenge,
+} from '../powSolver.js';
 import type { RequestInit as UndiciRequestInit } from 'undici';
 import {
   BasePlatformAdapter,
@@ -48,6 +55,9 @@ import {
 
 const TOKEN_GROUP_FIELDS = ['group', 'group_name', 'token_group'] as const;
 const MAX_USER_ID_PROBE_CANDIDATES = 8;
+const MAX_POW_CHALLENGE_ATTEMPTS = 2;
+
+type CheckinJsonRequest = (url: string, options?: UndiciRequestInit) => Promise<any>;
 
 export class NewApiAdapter extends BasePlatformAdapter {
   override readonly supportsCheckin: boolean = true;
@@ -875,7 +885,7 @@ export class NewApiAdapter extends BasePlatformAdapter {
     }
   }
 
-  private async tryTurnstileCheckin(baseUrl: string, headers: Record<string, string>): Promise<CheckinResult | null> {
+  private async solveTurnstileForCheckin(baseUrl: string): Promise<string | null> {
     const solverUrl = config.turnstileSolverUrl.trim();
     if (!solverUrl) return null;
     // The site's own /api/status key wins: a global TURNSTILE_SITE_KEY only
@@ -894,10 +904,141 @@ export class NewApiAdapter extends BasePlatformAdapter {
       console.warn(`[turnstile] ${baseUrl} solver 失败：${solved.error}`);
       return null;
     }
+    return solved.token;
+  }
+
+  private buildCheckinUrl(
+    baseUrl: string,
+    params: { turnstile?: string; powChallenge?: string; powNonce?: string },
+  ): string {
+    const query: string[] = [];
+    if (params.turnstile) query.push(`turnstile=${encodeURIComponent(params.turnstile)}`);
+    if (params.powChallenge) query.push(`pow_challenge=${encodeURIComponent(params.powChallenge)}`);
+    if (params.powNonce) query.push(`pow_nonce=${encodeURIComponent(params.powNonce)}`);
+    return query.length > 0
+      ? `${baseUrl}/api/user/checkin?${query.join('&')}`
+      : `${baseUrl}/api/user/checkin`;
+  }
+
+  private async fetchPowChallenge(
+    baseUrl: string,
+    headers: Record<string, string>,
+    request: CheckinJsonRequest = (url, options) => this.fetchJson<any>(url, options),
+  ): Promise<{ challenge: PowChallenge } | { error: string }> {
+    try {
+      const res = await request(`${baseUrl}/api/user/pow/challenge?action=checkin`, { headers });
+      if (!res) return { error: 'PoW 挑战获取失败：站点未返回有效响应' };
+      if (res.success === false) {
+        const message = this.extractResponseMessage(res);
+        return { error: `PoW 挑战获取失败：${message || '站点拒绝发放挑战'}` };
+      }
+      const challenge = parsePowChallenge(res);
+      if (!challenge) return { error: 'PoW 挑战响应无效' };
+      return { challenge };
+    } catch (err) {
+      const message = this.formatRequestErrorMessage(err) || '请求失败';
+      return { error: `PoW 挑战获取失败：${message}` };
+    }
+  }
+
+  private async solvePowChallenge(
+    baseUrl: string,
+    headers: Record<string, string>,
+    request: CheckinJsonRequest,
+  ): Promise<{ challenge: PowChallenge; nonce: string } | { error: string }> {
+    const fetched = await this.fetchPowChallenge(baseUrl, headers, request);
+    if ('error' in fetched) return fetched;
+    const solved = await solvePowNonce({
+      prefix: fetched.challenge.prefix,
+      difficulty: fetched.challenge.difficulty,
+      expiresAtMs: fetched.challenge.expiresAtMs,
+      timeoutMs: config.checkinPowTimeoutMs,
+    });
+    if (!solved.success) return { error: solved.error };
+    return { challenge: fetched.challenge, nonce: solved.nonce };
+  }
+
+  private async tryPowCheckin(
+    baseUrl: string,
+    headers: Record<string, string>,
+    options?: { turnstileToken?: string; request?: CheckinJsonRequest },
+  ): Promise<CheckinResult | null> {
+    if (!config.checkinPowEnabled) return null;
+    const request: CheckinJsonRequest = options?.request
+      ?? ((url, init) => this.fetchJson<any>(url, init));
+    let turnstileToken = (options?.turnstileToken || '').trim();
+    let turnstileSolveAttempted = false;
+
+    for (let attempt = 1; attempt <= MAX_POW_CHALLENGE_ATTEMPTS; attempt += 1) {
+      const solved = await this.solvePowChallenge(baseUrl, headers, request);
+      if ('error' in solved) {
+        return { success: false, message: solved.error };
+      }
+
+      const url = this.buildCheckinUrl(baseUrl, {
+        turnstile: turnstileToken || undefined,
+        powChallenge: solved.challenge.challengeId,
+        powNonce: solved.nonce,
+      });
+
+      let success = false;
+      let reward: string | undefined;
+      let message = '';
+      try {
+        const res = await this.fetchCheckinJsonWithRetry(() => request(url, { method: 'POST', headers }));
+        if (res?.success) {
+          success = true;
+          message = typeof res.message === 'string' && res.message.trim()
+            ? res.message.trim()
+            : 'checkin success';
+          reward = res.data?.reward?.toString() ?? res.data?.quota_awarded?.toString();
+        } else {
+          message = this.extractResponseMessage(res) || 'checkin failed';
+        }
+      } catch (err) {
+        message = this.formatRequestErrorMessage(err) || 'checkin request failed';
+      }
+
+      if (success) {
+        return { success: true, message, reward };
+      }
+      if (isAlreadyCheckedInMessage(message)) {
+        return { success: false, message };
+      }
+
+      if (isTurnstileRequiredMessage(message)) {
+        if (turnstileSolveAttempted || attempt >= MAX_POW_CHALLENGE_ATTEMPTS) {
+          return { success: false, message: `PoW 签到需要 Turnstile 验证：${message}` };
+        }
+        const token = await this.solveTurnstileForCheckin(baseUrl);
+        if (!token) {
+          return { success: false, message: `PoW 签到需要 Turnstile 验证：${message}` };
+        }
+        turnstileToken = token;
+        turnstileSolveAttempted = true;
+        continue;
+      }
+
+      if (
+        (isPowRequiredMessage(message) || isPowExpiredMessage(message))
+        && attempt < MAX_POW_CHALLENGE_ATTEMPTS
+      ) {
+        continue;
+      }
+
+      return { success: false, message: `PoW 签到失败：${message}` };
+    }
+
+    return { success: false, message: 'PoW 签到失败' };
+  }
+
+  private async tryTurnstileCheckin(baseUrl: string, headers: Record<string, string>): Promise<CheckinResult | null> {
+    const token = await this.solveTurnstileForCheckin(baseUrl);
+    if (!token) return null;
 
     try {
       const res = await this.fetchJson<any>(
-        `${baseUrl}/api/user/checkin?turnstile=${encodeURIComponent(solved.token)}`,
+        this.buildCheckinUrl(baseUrl, { turnstile: token }),
         { method: 'POST', headers },
       );
       if (res?.success) {
@@ -908,8 +1049,15 @@ export class NewApiAdapter extends BasePlatformAdapter {
         };
       }
       const message = this.extractResponseMessage(res);
+      if (message && isPowRequiredMessage(message) && config.checkinPowEnabled) {
+        return await this.tryPowCheckin(baseUrl, headers, { turnstileToken: token });
+      }
       return message ? { success: false, message } : null;
-    } catch {
+    } catch (err) {
+      const message = this.formatRequestErrorMessage(err);
+      if (message && isPowRequiredMessage(message) && config.checkinPowEnabled) {
+        return await this.tryPowCheckin(baseUrl, headers, { turnstileToken: token });
+      }
       return null;
     }
   }
@@ -929,9 +1077,8 @@ export class NewApiAdapter extends BasePlatformAdapter {
 
     const rawCredential = normalizeOneApiTokenKey(accessToken);
     if (!this.isCookieHeaderCredential(rawCredential)) {
+      const headers = this.authHeaders(accessToken, resolvedUserId || undefined);
       try {
-        const headers = this.authHeaders(accessToken, resolvedUserId || undefined);
-
         const res = await this.fetchCheckinJsonWithRetry(() => this.fetchJson<any>(`${baseUrl}/api/user/checkin`, {
           method: 'POST',
           headers,
@@ -948,9 +1095,17 @@ export class NewApiAdapter extends BasePlatformAdapter {
           const turnstileResult = await this.tryTurnstileCheckin(baseUrl, headers);
           if (turnstileResult) return turnstileResult;
         }
+        if (isPowRequiredMessage(directMessage) && config.checkinPowEnabled) {
+          const powResult = await this.tryPowCheckin(baseUrl, headers);
+          if (powResult) return powResult;
+        }
       } catch (err) {
         const parsed = this.formatRequestErrorMessage(err);
         rememberFailure(parsed);
+        if (isPowRequiredMessage(parsed) && config.checkinPowEnabled) {
+          const powResult = await this.tryPowCheckin(baseUrl, headers);
+          if (powResult) return powResult;
+        }
       }
     }
 
@@ -1004,6 +1159,12 @@ export class NewApiAdapter extends BasePlatformAdapter {
             return { success: false, message: cookieMessage };
           }
           rememberFailure(cookieMessage);
+          if (isPowRequiredMessage(cookieMessage) && config.checkinPowEnabled) {
+            const powResult = await this.tryPowCheckin(baseUrl, headers, {
+              request: (url, options) => this.fetchJsonRaw<any>(url, options),
+            });
+            if (powResult) return powResult;
+          }
         } catch (err) {
           const parsed = this.formatRequestErrorMessage(err);
           rememberFailure(parsed);

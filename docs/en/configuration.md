@@ -158,6 +158,8 @@ The following parameters are currently more deployment-level, and it is still re
 | `TURNSTILE_SOLVER_URL` | Cloudflare Turnstile solver URL (used when new-api check-in hits Turnstile; empty disables) | empty |
 | `TURNSTILE_SITE_KEY` | Fallback Turnstile site key (otherwise read from the site's `/api/status` `turnstile_site_key`) | empty |
 | `TURNSTILE_SOLVER_API_KEY` | Optional Bearer API key for the Turnstile solver | empty |
+| `CHECKIN_POW_ENABLED` | Solve and resubmit new-api PoW check-in challenges automatically (enabled by default) | `true` |
+| `CHECKIN_POW_TIMEOUT_MS` | Per-challenge PoW solving timeout in milliseconds (also capped by challenge `expires_at`) | `20000` |
 
 Notes:
 

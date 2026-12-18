@@ -158,6 +158,8 @@
 | `TURNSTILE_SOLVER_URL` | Cloudflare Turnstile solver 地址（new-api 签到遇到 Turnstile 时调用；留空禁用） | 空 |
 | `TURNSTILE_SITE_KEY` | Turnstile site key 兜底（缺省时读取站点 `/api/status` 的 `turnstile_site_key`） | 空 |
 | `TURNSTILE_SOLVER_API_KEY` | Turnstile solver Bearer 鉴权 key（可选） | 空 |
+| `CHECKIN_POW_ENABLED` | new-api 签到遇到 PoW 挑战时自动取题、解算并重发（默认开启） | `true` |
+| `CHECKIN_POW_TIMEOUT_MS` | 单次 PoW 求解超时（毫秒，同时受挑战 `expires_at` 约束） | `20000` |
 
 注意：
 

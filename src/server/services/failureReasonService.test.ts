@@ -58,4 +58,13 @@ describe('failureReasonService', () => {
     expect(result.code).toBe('checkin_not_supported');
     expect(result.category).toBe('site');
   });
+
+  it('classifies PoW check-in failures as verification issues', () => {
+    const result = classifyFailureReason({
+      message: 'PoW 签到失败：PoW challenge expired',
+      status: 'failed',
+    });
+    expect(result.code).toBe('pow_checkin_failed');
+    expect(result.category).toBe('verification');
+  });
 });

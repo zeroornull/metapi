@@ -66,6 +66,19 @@ describe('buildConfig', () => {
     expect(config.codexResponsesWebsocketBeta).toBe('responses_websockets=2099-01-01');
   });
 
+  it('defaults PoW check-in settings and accepts environment overrides', () => {
+    const defaults = buildConfig({});
+    expect(defaults.checkinPowEnabled).toBe(true);
+    expect(defaults.checkinPowTimeoutMs).toBe(20_000);
+
+    const overridden = buildConfig({
+      CHECKIN_POW_ENABLED: 'false',
+      CHECKIN_POW_TIMEOUT_MS: '5000',
+    });
+    expect(overridden.checkinPowEnabled).toBe(false);
+    expect(overridden.checkinPowTimeoutMs).toBe(5000);
+  });
+
   it('accepts JSON request bodies larger than Fastify default 1 MiB', async () => {
     const app = Fastify(buildFastifyOptions(buildConfig({})));
     const largeText = 'a'.repeat(2 * 1024 * 1024);

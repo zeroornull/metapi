@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import type { FastifyServerOptions } from 'fastify';
 import { normalizePayloadRulesConfig } from './services/payloadRules.js';
+import { DEFAULT_POW_TIMEOUT_MS } from './services/powSolver.js';
 
 const DEFAULT_REQUEST_BODY_LIMIT = 20 * 1024 * 1024;
 const DEFAULT_CODEX_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann';
@@ -91,6 +92,8 @@ export function buildConfig(env: NodeJS.ProcessEnv) {
     turnstileSolverUrl: (env.TURNSTILE_SOLVER_URL || '').trim().replace(/\/+$/, ''),
     turnstileSiteKey: (env.TURNSTILE_SITE_KEY || '').trim(),
     turnstileSolverApiKey: parseOptionalSecret(env.TURNSTILE_SOLVER_API_KEY),
+    checkinPowEnabled: parseBoolean(env.CHECKIN_POW_ENABLED, true),
+    checkinPowTimeoutMs: Math.max(100, Math.trunc(parseNumber(env.CHECKIN_POW_TIMEOUT_MS, DEFAULT_POW_TIMEOUT_MS))),
     balanceRefreshCron: env.BALANCE_REFRESH_CRON || '0 * * * *',
     logCleanupCron: env.LOG_CLEANUP_CRON || '0 6 * * *',
     logCleanupConfigured: false,

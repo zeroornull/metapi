@@ -12,6 +12,7 @@ type FailureReasonCode =
   | 'site_disabled'
   | 'checkin_not_supported'
   | 'manual_turnstile_required'
+  | 'pow_checkin_failed'
   | 'cloudflare_tunnel_unavailable'
   | 'cloudflare_challenge'
   | 'token_expired'
@@ -135,6 +136,16 @@ export function classifyFailureReason(
       title: '上游站点错误',
       actionHint: '稍后重试',
       detailHint: '站点返回服务端错误，通常需要站点恢复后才可成功。',
+    };
+  }
+
+  if (includesAny(text, ['pow 签到', 'pow challenge', 'pow_challenge', 'pow_nonce', 'pow 求解', 'pow 挑战', 'pow 校验'])) {
+    return {
+      code: 'pow_checkin_failed',
+      category: 'verification',
+      title: '签到 PoW 校验失败',
+      actionHint: '稍后重试并检查站点 PoW 设置',
+      detailHint: '站点要求完成工作量证明（PoW）才能签到，自动求解或提交未通过。',
     };
   }
 
