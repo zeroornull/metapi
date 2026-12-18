@@ -85,3 +85,23 @@ export function isUnsupportedCheckinMessage(message?: string | null): boolean {
     text.includes('not support checkin')
   );
 }
+
+export function isAlreadyCheckedInMessage(message?: string | null): boolean {
+  if (!message) return false;
+  const text = message.trim();
+  if (!text) return false;
+  const normalized = text.toLowerCase();
+  return (
+    normalized.includes('already checked in') ||
+    normalized.includes('already signed') ||
+    normalized.includes('already sign in') ||
+    text.includes('\u4eca\u65e5\u5df2\u7b7e\u5230') ||
+    text.includes('\u4eca\u5929\u5df2\u7b7e\u5230') ||
+    text.includes('\u4eca\u5929\u5df2\u7ecf\u7b7e\u5230') ||
+    text.includes('\u4eca\u65e5\u5df2\u7ecf\u7b7e\u5230') ||
+    text.includes('\u5df2\u7ecf\u7b7e\u5230') ||
+    text.includes('\u5df2\u7b7e\u5230') ||
+    text.includes('\u91cd\u590d\u7b7e\u5230') ||
+    text.includes('\u7b7e\u5230\u8fc7')
+  );
+}

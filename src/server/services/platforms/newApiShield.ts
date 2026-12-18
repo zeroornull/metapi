@@ -1,5 +1,6 @@
 import { parseJsonSafe } from '../../shared/values.js';
 import { fetch, type RequestInit as UndiciRequestInit } from 'undici';
+import { PLATFORM_REQUEST_TIMEOUT_MS, withRequestTimeoutSignal } from '../../shared/networkRequest.js';
 import { withSiteProxyRequestInit } from '../siteProxy.js';
 
 const SHIELD_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36';
@@ -215,9 +216,10 @@ export async function fetchJsonWithShieldCookieRetry<T>(
     delete headers.cookie;
   }
 
+  const baseRequestOptions = withRequestTimeoutSignal(options, PLATFORM_REQUEST_TIMEOUT_MS);
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const requestOptions: UndiciRequestInit = {
-      ...options,
+      ...baseRequestOptions,
       body: options?.body ?? undefined,
       headers,
     };

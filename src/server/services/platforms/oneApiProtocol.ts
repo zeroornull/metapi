@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { RequestInit } from 'undici';
+import { CHECKIN_RETRY_DELAYS_MS, describeErrorCause, retryOnNetworkError } from '../../shared/networkRequest.js';
 import { requireBalanceNumber } from './base.js';
 import type { ApiTokenInfo, BalanceInfo, CheckinResult, CreateApiTokenOptions, SiteAnnouncement } from './base.js';
 import {
@@ -30,13 +31,19 @@ export async function checkinOneApi(
   fetchJson: FetchJson, baseUrl: string, headers: Record<string, string>,
 ): Promise<CheckinResult> {
   try {
-    const res = await fetchJson<any>(`${baseUrl}/api/user/checkin`, { method: 'POST', headers });
+    const res = await retryOnNetworkError(
+      () => fetchJson<any>(`${baseUrl}/api/user/checkin`, { method: 'POST', headers }),
+      { retryDelaysMs: CHECKIN_RETRY_DELAYS_MS },
+    );
     if (res?.success) {
       return { success: true, message: res.message || 'Check-in successful', reward: res.data?.reward?.toString() };
     }
     return { success: false, message: res?.message || 'Check-in failed' };
   } catch (err: any) {
-    return { success: false, message: err.message };
+    const raw = typeof err?.message === 'string' ? err.message.trim() : '';
+    const cause = describeErrorCause(err);
+    const message = raw && cause && !raw.includes(`(${cause})`) ? `${raw} (${cause})` : raw;
+    return { success: false, message: message || 'Check-in failed' };
   }
 }
 
